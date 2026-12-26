@@ -5,7 +5,7 @@
    =========================================================== */
 
 const $ = (id) => document.getElementById(id);
-const API_BASE = new URLSearchParams(location.search).get('api') || 'http://127.0.0.1:8000';
+const API_BASE = new URLSearchParams(location.search).get('api') || '';
 
 let winners = [];
 let awards = [];
