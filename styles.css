@@ -200,10 +200,9 @@ body {
 .roll-grid.is-vertical { flex-direction: column; align-items: center; }
 /* 竖排聚焦：固定两栏居中，竖线位置钉死不随文字宽度晃动 */
 .roll-grid.is-vertical .prize-card {
-  flex: 0 0 auto; width: min(720px, 100%); min-height: 92px;
+  flex: 0 0 auto; width: min(720px, 100%); min-height: var(--row-h, 92px);
   display: grid; grid-template-columns: var(--v-col, 180px) 2px var(--v-col, 180px);
   justify-content: center; align-items: center;
-  --v-col: 180px; --no-pr: 22px; --person-pl: 22px;
 }
 .roll-grid.is-vertical .prize-id { justify-self: end; text-align: right; }
 .roll-grid.is-vertical .prize-name { justify-self: start; text-align: left; }
@@ -213,7 +212,7 @@ body {
 }
 .roll-grid.is-grid {
   display: grid; grid-template-columns: repeat(var(--roll-cols), minmax(0, 1fr));
-  justify-items: stretch;
+  justify-items: stretch; align-content: center;
 }
 
 .prize-card {
@@ -378,7 +377,7 @@ body {
 
 /* ---------- 中央名单弹层 ---------- */
 .reveal {
-  position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; overflow: hidden;
+  position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; overflow: hidden;
   background: radial-gradient(circle at 50% 50%, rgba(90, 6, 16, .72), rgba(20, 1, 4, .9));
   backdrop-filter: blur(7px);
 }
@@ -399,7 +398,7 @@ body {
 /* 条条排布：完整矩阵，横向铺满、一屏显示，配色与文案不变 */
 .roll-reveal-card {
   width: 1820px; min-height: 620px; max-height: 960px;
-  padding: 44px 54px; display: flex; flex-direction: column; justify-content: center;
+  padding: 44px 54px; display: flex; flex-direction: column; justify-content: safe center;
   --name-size: 36px; --no-size: 20px; --item-py: 14px; --item-px: 26px;
   --no-pr: 14px; --person-pl: 14px;
 }
@@ -465,8 +464,8 @@ body {
 .roll-reveal-card.grid-squeeze { min-height: 0 !important; padding-top: 28px !important; padding-bottom: 28px !important; }
 .grid-squeeze .reveal-label { font-size: 34px; }
 .grid-squeeze .reveal-award { font-size: 22px; margin-top: 10px; }
-.grid-squeeze .roll-reveal-list { margin-top: 18px; gap: 8px 10px !important; }
-.grid-squeeze .roll-reveal-item { min-height: 48px !important; padding-top: 5px !important; padding-bottom: 5px !important; }
+.grid-squeeze .roll-reveal-list { margin-top: 18px; gap: var(--row-gap, 8px) 10px !important; }
+.grid-squeeze .roll-reveal-item { min-height: var(--row-h, 48px) !important; padding-top: 5px !important; padding-bottom: 5px !important; }
 .grid-squeeze .reveal-tip { margin-top: 16px; font-size: 13px; }
 
 /* ---------- 弹窗 ---------- */

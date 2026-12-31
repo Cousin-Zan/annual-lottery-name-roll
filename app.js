@@ -385,41 +385,74 @@ function computeCardSizes(n) {
   // 按内部细框内的安全区计算，卡片不越过装饰边框
   const bw = Math.max(360, (grid.clientWidth || 900) - 16);
   const bh = Math.max(200, (grid.clientHeight || 460) - 12);
-  const g = chooseRollGrid(n, bw);
-  const tier = g ? ROLL_TIERS[g.cols] : ROLL_TIERS[5];
-  const cols = g ? g.cols : 5;
-  const rows = g ? g.rows : Math.ceil(n / 5);
-  let rowH, rowGap;
-  if (g) {
-    rowH = ROLL_ROW_H[g.rows];
-    rowGap = ROLL_ROW_GAP[g.rows];
-  } else if (n > 6) {
-    rowH = Math.max(50, Math.min(64, Math.round(600 / rows)));
-    rowGap = 10;
-  } else {
-    rowH = 92;
-    rowGap = 14;
+  let g = chooseRollGrid(n, bw);
+  let cols = g ? g.cols : (n <= 6 ? 1 : 5);
+  let rows = g ? g.rows : (n <= 6 ? n : Math.ceil(n / 5));
+  let tier = { ...(g ? ROLL_TIERS[g.cols] : ROLL_TIERS[5]) };
+  let rowH = g ? ROLL_ROW_H[g.rows] : (n > 6 ? Math.max(50, Math.min(64, Math.round(600 / rows))) : 92);
+  let rowGap = g ? ROLL_ROW_GAP[g.rows] : (n > 6 ? 10 : 14);
+  const vertical = n <= 6;
+  // 卡片实际高度由字号+内边距撑住，仅压 --row-h 不会真正缩小卡片
+  const minCardH = () => Math.max(22, Math.ceil(tier.name * 1.15 + tier.itemPy * 2 + 2));
+  const totalH = () => rows * Math.max(rowH, minCardH()) + (rows - 1) * rowGap;
+
+  // 一级兜底：同步压缩行高、间距、字号与内边距
+  for (let i = 0; i < 10 && totalH() > bh; i++) {
+    const k = Math.max(0.5, Math.min(0.9, (bh - 2) / totalH()));
+    rowGap = Math.max(2, Math.floor(rowGap * k));
+    rowH = Math.max(20, Math.floor(rowH * k));
+    tier = {
+      name: Math.max(12, Math.floor(tier.name * k)),
+      num: Math.max(9, Math.floor(tier.num * k)),
+      itemPy: Math.max(2, Math.floor(tier.itemPy * k)),
+      padX: Math.max(4, Math.floor(tier.padX * k)),
+      noPr: Math.max(3, Math.floor(tier.noPr * k)),
+      personPl: Math.max(3, Math.floor(tier.personPl * k)),
+    };
   }
-  const availH = bh;
-  if (rows * rowH + (rows - 1) * rowGap > availH) {
-    rowGap = Math.min(rowGap, 6);
-    rowH = Math.max(28, Math.floor((availH - (rows - 1) * rowGap) / rows));
+
+  // 二级兜底：极端矮屏 + 超多人数，字号已到下限仍超高 → 自动增列减少行数
+  if (!vertical && totalH() > bh) {
+    const minH = minCardH();
+    const maxRows = Math.max(1, Math.floor((bh + 2) / (minH + 2)));
+    cols = Math.min(14, Math.max(cols, Math.ceil(n / maxRows)));
+    rows = Math.ceil(n / cols);
+    g = null;
+    rowGap = 2;
+    rowH = minH;
   }
+
   baseNameSize = tier.name;
   baseNumSize = tier.num;
   grid.className = 'roll-grid';
-  if (n <= 6) grid.classList.add('is-vertical');
-  if (g) { grid.classList.add('is-grid', 'cols-' + g.cols); grid.style.setProperty('--roll-cols', g.cols); }
-  else grid.style.removeProperty('--roll-cols');
-  grid.style.setProperty('--row-h', rowH + 'px');
-  grid.style.setProperty('--row-gap', rowGap + 'px');
+  if (vertical) {
+    grid.classList.add('is-vertical');
+    // 竖排栏宽随可用宽度收敛，窄屏不横向溢出
+    tier.padX = Math.min(tier.padX, 12);
+    tier.noPr = Math.min(tier.noPr, 16);
+    tier.personPl = Math.min(tier.personPl, 16);
+    grid.style.setProperty('--v-col', Math.max(60, Math.min(180, Math.floor((bw - tier.padX * 2 - 20) / 2))) + 'px');
+  } else {
+    grid.style.removeProperty('--v-col');
+  }
+  if (g) {
+    grid.classList.add('is-grid', 'cols-' + g.cols);
+    grid.style.setProperty('--roll-cols', g.cols);
+  } else if (!vertical) {
+    grid.classList.add('is-grid');
+    grid.style.setProperty('--roll-cols', cols);
+  } else {
+    grid.style.removeProperty('--roll-cols');
+  }
+  grid.style.setProperty('--row-h', Math.round(rowH) + 'px');
+  grid.style.setProperty('--row-gap', Math.round(rowGap) + 'px');
   grid.style.setProperty('--gap', '12px');
-  grid.style.setProperty('--card-name', baseNameSize + 'px');
-  grid.style.setProperty('--card-num', baseNumSize + 'px');
-  grid.style.setProperty('--item-py', tier.itemPy + 'px');
-  grid.style.setProperty('--pad-x', tier.padX + 'px');
-  grid.style.setProperty('--no-pr', tier.noPr + 'px');
-  grid.style.setProperty('--person-pl', tier.personPl + 'px');
+  grid.style.setProperty('--card-name', Math.round(tier.name) + 'px');
+  grid.style.setProperty('--card-num', Math.round(tier.num) + 'px');
+  grid.style.setProperty('--item-py', Math.round(tier.itemPy) + 'px');
+  grid.style.setProperty('--pad-x', Math.round(tier.padX) + 'px');
+  grid.style.setProperty('--no-pr', Math.round(tier.noPr) + 'px');
+  grid.style.setProperty('--person-pl', Math.round(tier.personPl) + 'px');
 }
 function buildCards(n) {
   const grid = $('rollGrid');
@@ -668,6 +701,36 @@ function fitRevealStage() {
   const s = Math.max(0.2, Math.min((window.innerWidth - 24) / 1920, (window.innerHeight - 24) / 1080, 1));
   $('revealStage').style.transform = `scale(${s.toFixed(4)})`;
 }
+// 一屏兜底：先收紧，再按比例同步压行高/行距/字号/内边距，极端人数自动增列
+function fitRevealOneScreen(card, list) {
+  const maxH = 956; // 卡片 max-height 960 扣掉上下 2px 边框
+  if (card.scrollHeight <= maxH) return;
+  card.classList.add('grid-squeeze');
+  fitRevealText();
+  if (card.scrollHeight <= maxH) return;
+  for (let i = 0; i < 8 && card.scrollHeight > maxH; i++) {
+    const cs = getComputedStyle(card);
+    const k = Math.max(0.62, Math.min(0.92, (maxH - 4) / card.scrollHeight));
+    const rowH = parseFloat(cs.getPropertyValue('--row-h')) || 50;
+    const rowGap = parseFloat(cs.getPropertyValue('--row-gap')) || 10;
+    const nameSize = parseFloat(cs.getPropertyValue('--name-size')) || 36;
+    const noSize = parseFloat(cs.getPropertyValue('--no-size')) || 20;
+    const itemPy = parseFloat(cs.getPropertyValue('--item-py')) || 14;
+    card.style.setProperty('--row-h', Math.max(28, Math.floor(rowH * k)) + 'px');
+    card.style.setProperty('--row-gap', Math.max(3, Math.floor(rowGap * k)) + 'px');
+    card.style.setProperty('--name-size', Math.max(14, Math.floor(nameSize * k)) + 'px');
+    card.style.setProperty('--no-size', Math.max(10, Math.floor(noSize * k)) + 'px');
+    card.style.setProperty('--item-py', Math.max(3, Math.floor(itemPy * k)) + 'px');
+    fitRevealText();
+  }
+  if (card.scrollHeight <= maxH) return;
+  let cols = parseInt(list.style.getPropertyValue('--cols') || '5', 10);
+  while (cols < 12 && card.scrollHeight > maxH) {
+    cols++;
+    list.style.setProperty('--cols', cols);
+    fitRevealText();
+  }
+}
 function showReveal(people) {
   const award = currentAward ? currentAward.name : '';
   const card = $('revealCard');
@@ -706,10 +769,7 @@ function showReveal(people) {
   $('reveal').hidden = false;
   fitRevealStage();
   fitRevealText();
-  if (card.scrollHeight > 960) {
-    card.classList.add('grid-squeeze');
-    fitRevealText();
-  }
+  fitRevealOneScreen(card, list);
   card.style.animation = 'none';
   void card.offsetWidth;
   card.style.animation = '';
