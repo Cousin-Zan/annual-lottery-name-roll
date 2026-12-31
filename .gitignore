@@ -5,6 +5,13 @@ lottery.db-*
 中奖名单.csv
 抽奖日志.log
 截图备份/
+奖品图/
+
+# 过程效果图（正式功能已合入页面）
+*-demo.html
+
+# WorkBuddy 本地项目数据
+.workbuddy/
 
 # Python
 __pycache__/

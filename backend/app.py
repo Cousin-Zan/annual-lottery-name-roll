@@ -6,12 +6,16 @@ Python Flask + 本地 SQLite (lottery.db)，无需安装数据库服务。
 
 user_list 表结构：work_no(工号) / name(姓名) / dept(部门) / is_won(是否中奖)
 """
+import base64
 import csv
 import json
 import os
 import random
+import re
 import sqlite3
+import struct
 import threading
+import urllib.parse
 from datetime import datetime
 
 from flask import Flask, request, jsonify, send_file, send_from_directory
@@ -20,6 +24,8 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(APP_DIR, "lottery.db")
 WINNERS_CSV = os.path.join(APP_DIR, "中奖名单.csv")
 LOG_FILE = os.path.join(APP_DIR, "抽奖日志.log")
+PRIZE_IMG_DIR = os.path.join(APP_DIR, "奖品图")
+SHOT_DIR = os.path.join(APP_DIR, "截图备份")
 FILE_LOCK = threading.Lock()
 DEFAULT_AWARDS = [
     {"name": "特等奖", "prize": "", "count": 1, "rounds": 1, "roundCounts": [1]},
@@ -214,6 +220,9 @@ def get_awards(conn):
             a["rounds"] = len(plan)
             a["roundCounts"] = plan
             changed = True
+        if "image" not in a:
+            a["image"] = ""
+            changed = True
     if changed:
         set_state(conn, "awards", awards)
         conn.commit()
@@ -257,6 +266,65 @@ def ensure_history(conn):
     set_state(conn, "drawn_history", sorted(history))
     conn.commit()
     return history
+
+
+def clean_prize_image(raw):
+    """把前端传来的奖品图地址规范化为本地 /api/prize-image/<file>；无效则返回空。"""
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    prefix = "/api/prize-image/"
+    if raw.startswith(prefix):
+        raw = raw[len(prefix):]
+    fname = os.path.basename(raw)
+    if not fname or not re.match(r"^[0-9A-Za-z_\-.]+$", fname) or fname in (".", ".."):
+        return ""
+    return prefix + fname if os.path.isfile(os.path.join(PRIZE_IMG_DIR, fname)) else ""
+
+
+def image_dimensions(content, ext):
+    """零依赖读取 PNG / JPG / WEBP / GIF 宽高，失败返回 None。"""
+    try:
+        if ext == ".png" and content[:8] == b"\x89PNG\r\n\x1a\n" and content[12:16] == b"IHDR":
+            return struct.unpack(">II", content[16:24])
+        if ext == ".gif" and content[:3] == b"GIF":
+            return struct.unpack("<HH", content[6:10])
+        if ext in {".jpg", ".jpeg"} and content[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(content):
+                if content[i] != 0xFF:
+                    i += 1
+                    continue
+                while i < len(content) and content[i] == 0xFF:
+                    i += 1
+                marker = content[i]
+                i += 1
+                if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7:
+                    continue
+                seglen = struct.unpack(">H", content[i:i + 2])[0]
+                if seglen < 2 or i + seglen > len(content):
+                    return None
+                if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                              0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+                    h, w = struct.unpack(">HH", content[i + 3:i + 7])
+                    return w, h
+                i += seglen
+        if ext == ".webp" and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            chunk = content[12:16]
+            if chunk == b"VP8X" and len(content) >= 30:
+                w = int.from_bytes(content[24:27], "little") + 1
+                h = int.from_bytes(content[27:30], "little") + 1
+                return w, h
+            if chunk == b"VP8 " and len(content) >= 30:
+                w = struct.unpack("<H", content[26:28])[0] & 0x3FFF
+                h = struct.unpack("<H", content[28:30])[0] & 0x3FFF
+                return w, h
+            if chunk == b"VP8L" and len(content) >= 25 and content[20] == 0x2F:
+                bits = int.from_bytes(content[21:25], "little")
+                return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    except Exception:
+        return None
+    return None
 
 
 _conn = get_conn()
@@ -531,6 +599,39 @@ def awards_api():
     return jsonify({"ok": True, "awards": awards, "current": current})
 
 
+@app.route("/api/awards/image", methods=["POST"])
+def upload_award_image():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return fail("请选择图片文件")
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+        return fail("仅支持 PNG / JPG / WEBP / GIF 图片")
+    content = f.read()
+    if not content:
+        return fail("图片内容为空")
+    if len(content) > 5 * 1024 * 1024:
+        return fail("图片不能超过 5MB")
+    size = image_dimensions(content, ext)
+    if not size or size[0] <= 0 or size[1] <= 0:
+        return fail("无法读取图片尺寸，请上传 1:1 的 PNG / JPG / WEBP / GIF 图片")
+    if size[0] != size[1]:
+        return fail("奖品图必须为 1:1 正方形，当前为 %d×%d" % size)
+    os.makedirs(PRIZE_IMG_DIR, exist_ok=True)
+    fname = "%s_%s%s" % (datetime.now().strftime("%Y%m%d%H%M%S"), os.urandom(4).hex(), ext)
+    with open(os.path.join(PRIZE_IMG_DIR, fname), "wb") as fp:
+        fp.write(content)
+    log_event("奖品图上传", fname)
+    return jsonify({"ok": True, "url": "/api/prize-image/" + fname, "name": fname})
+
+
+@app.route("/api/prize-image/<filename>")
+def prize_image(filename):
+    if not re.match(r"^[0-9A-Za-z_\-.]+$", filename) or filename in (".", ".."):
+        return fail("文件名无效")
+    return send_from_directory(PRIZE_IMG_DIR, filename)
+
+
 @app.route("/api/awards/save", methods=["POST"])
 def save_awards():
     data = request.get_json(silent=True) or {}
@@ -577,6 +678,7 @@ def save_awards():
         clean.append({
             "name": name, "prize": prize, "count": count,
             "rounds": rounds, "roundCounts": plan,
+            "image": clean_prize_image(a.get("image")),
         })
     if not clean:
         return fail("至少需要保留一个奖项")
@@ -584,12 +686,80 @@ def save_awards():
     if current not in seen:
         current = clean[0]["name"]
     conn = get_conn()
+    prev = get_state(conn, "currentAward")
+    switched = prev != current
     set_state(conn, "awards", clean)
     set_state(conn, "currentAward", current)
     conn.commit()
     conn.close()
-    log_event("奖项设置", "共 %d 个奖项，当前奖项=%s" % (len(clean), current))
-    return jsonify({"ok": True, "awards": clean, "current": current})
+    log_event("奖项设置", "共 %d 个奖项，当前奖项=%s%s" % (
+        len(clean), current, "，已切换当前奖项" if switched else ""))
+    return jsonify({"ok": True, "awards": clean, "current": current, "switched": switched})
+
+
+# ---------- 揭晓截图自动备份 ----------
+def _safe_name(s, maxlen=24):
+    """把任意文本转成文件名安全片段（去掉路径分隔符与非法字符）。"""
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", str(s or "")).strip(" ._")
+    s = re.sub(r"_+", "_", s)
+    return (s[:maxlen] or "中奖")
+
+
+@app.route("/api/screenshot/save", methods=["POST"])
+def save_screenshot():
+    """接收前端揭晓画面截图（base64 PNG dataURL），静默保存到「截图备份」目录。
+
+    body: { image: 'data:image/png;base64,...', award: '一等奖', round: 3 }
+    文件名：yyyyMMdd_HHmmss_奖项_第N轮.png，重名时追加序号。
+    """
+    data = request.get_json(silent=True) or {}
+    image = str(data.get("image", "") or "")
+    if not image.startswith("data:image/") or "," not in image:
+        return fail("截图数据格式错误")
+    header, b64 = image.split(",", 1)
+    if "base64" not in header:
+        return fail("截图数据不是 base64 编码")
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return fail("截图数据解码失败")
+    if not raw or len(raw) < 512 or len(raw) > 30 * 1024 * 1024:
+        return fail("截图数据大小异常")
+    if not raw.startswith(b"\x89PNG"):
+        return fail("仅支持 PNG 截图")
+
+    award = _safe_name(data.get("award", "") or "中奖")
+    try:
+        round_no = max(1, int(data.get("round", 0)))
+    except (TypeError, ValueError):
+        round_no = 1
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    base = "%s_%s_第%d轮" % (stamp, award, round_no)
+    filename = base + ".png"
+    path = os.path.join(SHOT_DIR, filename)
+    seq = 2
+    while os.path.exists(path):
+        filename = "%s_%d.png" % (base, seq)
+        path = os.path.join(SHOT_DIR, filename)
+        seq += 1
+    with FILE_LOCK:
+        with open(path, "wb") as f:
+            f.write(raw)
+    log_event("揭晓截图", "%s（%d 字节）" % (filename, len(raw)))
+    return jsonify({"ok": True, "file": filename, "path": path})
+
+
+@app.route("/api/screenshots")
+def screenshots_api():
+    """返回已备份的揭晓截图列表（按时间倒序）。"""
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    names = sorted((f for f in os.listdir(SHOT_DIR) if f.lower().endswith(".png")), reverse=True)
+    return jsonify({
+        "ok": True,
+        "dir": os.path.basename(SHOT_DIR),
+        "screenshots": [{"name": n, "url": "/截图备份/" + urllib.parse.quote(n)} for n in names],
+    })
 
 
 # ---------- 本地文件 ----------
@@ -604,6 +774,9 @@ def local_files():
         "logFile": os.path.basename(LOG_FILE),
         "winners": winners_count,
         "logLines": sum(1 for _ in open(LOG_FILE, encoding="utf-8")) if os.path.exists(LOG_FILE) else 0,
+        "screenshotDir": os.path.basename(SHOT_DIR),
+        "screenshots": len([f for f in os.listdir(SHOT_DIR) if f.lower().endswith(".png")])
+        if os.path.isdir(SHOT_DIR) else 0,
     })
 
 

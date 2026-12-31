@@ -60,6 +60,7 @@ async function loadState() {
   $('statLeft').textContent = eligibleLeft;
   $('demoBanner').hidden = !state.demo;
   renderAwardBar();
+  renderPrizeShowcase();
   renderWinners();
   if (!cards.length) {
     $('rollGrid').innerHTML = '';
@@ -169,6 +170,58 @@ function renderAwardBar() {
   currentCount = Math.max(1, Math.min(60, perRound || 1));
   $('drawCount').textContent = currentCount;
   updateButtons();
+  closeAwardSwitch();
+}
+function renderPrizeShowcase() {
+  const box = $('prizeShowcase');
+  if (!box) return;
+  const a = currentAward;
+  const url = a && a.image ? a.image : '';
+  box.hidden = !url;
+  if (!url) return;
+  const img = $('prizeShowcaseImg');
+  if (img.getAttribute('src') !== url) img.src = url;
+  $('prizeShowcaseTitle').textContent = a.name || '';
+  $('prizeShowcasePrize').textContent = a.prize || '';
+}
+function closeAwardSwitch() {
+  $('awardSwitchMenu').hidden = true;
+  $('btnAwardSwitch').setAttribute('aria-expanded', 'false');
+}
+function toggleAwardSwitch() {
+  const menu = $('awardSwitchMenu');
+  if (!menu.hidden) { closeAwardSwitch(); return; }
+  menu.innerHTML = awards.map((a) => {
+    const done = Number(awardProgress[a.name] || 0);
+    const target = Number(a.count) || 1;
+    const active = currentAward && a.name === currentAward.name;
+    return `<button type="button" class="award-switch-item${active ? ' active' : ''}" data-award="${escapeHtml(a.name)}">` +
+      `<span>${active ? '✓ ' : ''}${escapeHtml(a.name)}</span><small>${done}/${target}</small></button>`;
+  }).join('');
+  menu.hidden = false;
+  $('btnAwardSwitch').setAttribute('aria-expanded', 'true');
+}
+async function switchCurrentAward(name) {
+  closeAwardSwitch();
+  if (!name || (currentAward && name === currentAward.name)) return;
+  if (rolling || locking) {
+    const ok = await askConfirm('切换奖项', '当前正在滚动抽奖，切换奖项会停止并重置本轮。确定继续吗？');
+    if (!ok) return;
+  }
+  try {
+    const payload = awards.map((a) => ({
+      name: a.name, prize: a.prize || '', image: a.image || '',
+      count: a.count, rounds: a.rounds, roundCounts: a.roundCounts,
+    }));
+    await post('/api/awards/save', { awards: payload, current: name });
+    resetStage();
+    clearTimeout(revealTimer);
+    hideReveal();
+    await loadState();
+    toast(`已切换到「${name}」，点击「开始新一轮」开始抽奖`);
+  } catch (err) {
+    toast('切换失败：' + err.message);
+  }
 }
 function updateButtons() {
   const start = $('btnStart');
@@ -300,45 +353,73 @@ function burstConfetti(el, amount = 18) {
   }
 }
 
-/* ---------- 滚动核心 ---------- */
-// 横条布局：以最多 50 条为基准，按舞台尺寸自动伸缩列数与行高，尽量铺满
-function gridColumns(n) {
-  if (n <= 2) return 1;
-  const board = $('rollBoard');
-  const bh = Math.max(260, board.clientHeight || 460);
-  const bw = Math.max(420, board.clientWidth || 900);
-  // 以最多 50 条为基准：5 列 × 10 行整齐铺满，列数随人数和舞台宽度伸缩
-  const maxRowsPerCol = 10;
-  const byRows = Math.ceil(n / maxRowsPerCol);
-  const minColW = 160;
-  const byWidth = Math.max(1, Math.floor((bw - 16) / minColW));
-  return Math.max(1, Math.min(byRows, byWidth, 8));
+/* ---------- 滚动核心：与揭晓层一致的完整矩阵排布 ---------- */
+const ROLL_TIERS = {
+  5:  { name: 38, num: 22, itemPy: 14, padX: 26, noPr: 14, personPl: 14 },
+  6:  { name: 34, num: 20, itemPy: 12, padX: 22, noPr: 12, personPl: 12 },
+  7:  { name: 30, num: 18, itemPy: 11, padX: 18, noPr: 10, personPl: 10 },
+  8:  { name: 26, num: 15, itemPy: 9,  padX: 14, noPr: 8,  personPl: 8 },
+  9:  { name: 23, num: 14, itemPy: 8,  padX: 11, noPr: 7,  personPl: 7 },
+  10: { name: 21, num: 13, itemPy: 7,  padX: 9,  noPr: 6,  personPl: 6 },
+};
+const ROLL_ROW_H = { 2: 108, 3: 90, 4: 76, 5: 64 };
+const ROLL_ROW_GAP = { 2: 22, 3: 18, 4: 15, 5: 13 };
+function rollCellWidth(c, bw) { return (bw - (c - 1) * 12) / c; }
+function chooseRollGrid(n, bw) {
+  if (n <= 6) return null;
+  const minCell = 150 * Math.min(1, bw / 1712);
+  const cands = [];
+  for (let r = 2; r <= 5; r++) {
+    for (let c = 5; c <= 10; c++) {
+      if (r * c !== n || r > c) continue;
+      if (rollCellWidth(c, bw) < minCell) continue;
+      cands.push({ rows: r, cols: c, score: Math.abs(c / r - 1.6) + r * 0.08 });
+    }
+  }
+  if (!cands.length) return null;
+  cands.sort((a, b) => a.score - b.score);
+  return cands[0];
 }
 function computeCardSizes(n) {
-  const cols = gridColumns(n);
-  const rows = Math.ceil(n / cols);
-  const board = $('rollBoard');
-  const availH = Math.max(200, board.clientHeight - 28);
-  // 行高封顶：人少时横条保持紧凑，人多时压缩；整体居中且行间尽量贴近
-  const rowH = Math.max(30, Math.min(52, (availH - (rows - 1) * 4) / rows));
-  baseNameSize = Math.round(Math.max(13, Math.min(24, rowH * 0.48)));
-  baseNumSize = Math.round(Math.max(11, Math.min(18, rowH * 0.36)));
-  // 列数越多每条越窄，工号区随之收窄，把空间留给姓名
-  const idW = [116, 100, 86, 76, 68, 60, 56, 52][Math.min(cols - 1, 7)];
-  const gap = cols >= 6 ? 3 : cols >= 4 ? 4 : 7;
-  const padX = cols >= 6 ? 6 : cols >= 4 ? 8 : 12;
-  // 少量横条限制整组宽度，避免一条横条拉满舞台；人多时宽度自然放满
-  const maxColW = [360, 320, 300, 260, 240, 220, 200, 180][Math.min(cols - 1, 7)];
-  const gridMaxW = cols * maxColW + (cols - 1) * 8;
   const grid = $('rollGrid');
-  grid.style.setProperty('--roll-cols', cols);
-  grid.style.setProperty('--grid-max-w', gridMaxW + 'px');
+  // 按内部细框内的安全区计算，卡片不越过装饰边框
+  const bw = Math.max(360, (grid.clientWidth || 900) - 16);
+  const bh = Math.max(200, (grid.clientHeight || 460) - 12);
+  const g = chooseRollGrid(n, bw);
+  const tier = g ? ROLL_TIERS[g.cols] : ROLL_TIERS[5];
+  const cols = g ? g.cols : 5;
+  const rows = g ? g.rows : Math.ceil(n / 5);
+  let rowH, rowGap;
+  if (g) {
+    rowH = ROLL_ROW_H[g.rows];
+    rowGap = ROLL_ROW_GAP[g.rows];
+  } else if (n > 6) {
+    rowH = Math.max(50, Math.min(64, Math.round(600 / rows)));
+    rowGap = 10;
+  } else {
+    rowH = 92;
+    rowGap = 14;
+  }
+  const availH = bh;
+  if (rows * rowH + (rows - 1) * rowGap > availH) {
+    rowGap = Math.min(rowGap, 6);
+    rowH = Math.max(28, Math.floor((availH - (rows - 1) * rowGap) / rows));
+  }
+  baseNameSize = tier.name;
+  baseNumSize = tier.num;
+  grid.className = 'roll-grid';
+  if (n <= 6) grid.classList.add('is-vertical');
+  if (g) { grid.classList.add('is-grid', 'cols-' + g.cols); grid.style.setProperty('--roll-cols', g.cols); }
+  else grid.style.removeProperty('--roll-cols');
   grid.style.setProperty('--row-h', rowH + 'px');
+  grid.style.setProperty('--row-gap', rowGap + 'px');
+  grid.style.setProperty('--gap', '12px');
   grid.style.setProperty('--card-name', baseNameSize + 'px');
   grid.style.setProperty('--card-num', baseNumSize + 'px');
-  grid.style.setProperty('--id-w', idW + 'px');
-  grid.style.setProperty('--gap', gap + 'px');
-  grid.style.setProperty('--pad-x', padX + 'px');
+  grid.style.setProperty('--item-py', tier.itemPy + 'px');
+  grid.style.setProperty('--pad-x', tier.padX + 'px');
+  grid.style.setProperty('--no-pr', tier.noPr + 'px');
+  grid.style.setProperty('--person-pl', tier.personPl + 'px');
 }
 function buildCards(n) {
   const grid = $('rollGrid');
@@ -352,7 +433,7 @@ function buildCards(n) {
     el.style.setProperty('--i', i);
     el.innerHTML = `
       <div class="prize-id">-------</div>
-      <span class="prize-sep">-</span>
+      <span class="prize-sep"></span>
       <div class="prize-name">？</div>`;
     grid.appendChild(el);
     cards.push({
@@ -369,13 +450,20 @@ function buildCards(n) {
 // 只在布局时测量一次可用宽度，滚动时复用缓存，避免每帧强制同步布局导致卡顿/闪退
 function measureCardWidths(card) {
   const cs = getComputedStyle(card.el);
-  const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
-  const gapX = parseFloat(cs.columnGap) || 7;
-  const idW = parseFloat(cs.getPropertyValue('--id-w')) || 100;
-  const inner = Math.max(100, card.el.clientWidth - (isNaN(padX) ? 0 : padX) - 2);
-  const workW = Math.min(idW, inner * 0.5);
-  card.workAvail = Math.max(30, workW - 4);
-  card.nameAvail = Math.max(40, inner - workW - gapX * 2 - 8);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const inner = Math.max(100, card.el.clientWidth - padX - 2);
+  const noPr = parseFloat(getComputedStyle(card.work).paddingRight) || 0;
+  const namePl = parseFloat(getComputedStyle(card.name).paddingLeft) || 0;
+  if (card.el.parentElement.classList.contains('is-vertical')) {
+    // 竖排固定两栏居中：按固定栏宽测算，竖线不随文字宽度晃动
+    const vCol = parseFloat(cs.getPropertyValue('--v-col')) || 180;
+    card.workAvail = Math.max(30, vCol - noPr - 4);
+    card.nameAvail = Math.max(40, vCol - namePl - 4);
+  } else {
+    const half = (inner - 1) / 2;
+    card.workAvail = Math.max(30, half - noPr - 4);
+    card.nameAvail = Math.max(40, half - namePl - 4);
+  }
 }
 function fitCardText(el, avail, text, base) {
   if (!el || !text) return;
@@ -535,43 +623,149 @@ async function stopRoll() {
   }
 }
 
-/* ---------- 停止后中央名单 ---------- */
+/* ---------- 停止后中央名单（完整矩阵排布，一屏显示） ---------- */
+function revealCellWidth(c) { return (1820 - 108 - (c - 1) * 12) / c; }
+function chooseRevealGrid(n) {
+  if (n <= 6) return null;
+  const cands = [];
+  for (let r = 2; r <= 5; r++) {
+    for (let c = 5; c <= 10; c++) {
+      if (r * c !== n || r > c) continue;
+      if (revealCellWidth(c) < 155) continue;
+      cands.push({ rows: r, cols: c, score: Math.abs(c / r - 1.6) + r * 0.08 });
+    }
+  }
+  if (!cands.length) return null;
+  cands.sort((a, b) => a.score - b.score);
+  return cands[0];
+}
+const REVEAL_ROW_H = { 2: 108, 3: 90, 4: 76, 5: 64 };
+const REVEAL_ROW_GAP = { 2: 22, 3: 18, 4: 15, 5: 13 };
+
+function fitRevealColumn(el, padCss) {
+  el.style.fontSize = '';
+  const base = parseFloat(getComputedStyle(el).fontSize);
+  const item = el.closest('.roll-reveal-item');
+  const cs = getComputedStyle(item);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const ownPad = parseFloat(getComputedStyle(el)[padCss]) || 0;
+  const avail = item.parentElement.classList.contains('is-vertical')
+    ? (parseFloat(cs.getPropertyValue('--v-col')) || 180) - ownPad - 4
+    : (item.clientWidth - padX) / 2 - ownPad - 4;
+  let units = 0;
+  for (const ch of el.textContent) units += /[\u4e00-\u9fff]/.test(ch) ? 1.06 : 0.62;
+  if (units > 0 && avail > 0) el.style.fontSize = Math.max(12, Math.floor(Math.min(base, avail / units))) + 'px';
+}
 function fitRevealText() {
   document.querySelectorAll('.roll-reveal-item').forEach((item) => {
-    const el = item.querySelector('.roll-reveal-person');
-    if (!el) return;
-    el.style.fontSize = '';
-    const base = parseFloat(getComputedStyle(el).fontSize);
-    const avail = el.clientWidth - 4;
-    let units = 0;
-    for (const ch of el.textContent) units += /[\u4e00-\u9fff]/.test(ch) ? 1.06 : 0.62;
-    if (units > 0) el.style.fontSize = Math.max(12, Math.floor(Math.min(base, avail / units))) + 'px';
+    const name = item.querySelector('.roll-reveal-person');
+    const no = item.querySelector('.roll-reveal-no');
+    if (name) fitRevealColumn(name, 'paddingLeft');
+    if (no) fitRevealColumn(no, 'paddingRight');
   });
+}
+function fitRevealStage() {
+  const s = Math.max(0.2, Math.min((window.innerWidth - 24) / 1920, (window.innerHeight - 24) / 1080, 1));
+  $('revealStage').style.transform = `scale(${s.toFixed(4)})`;
 }
 function showReveal(people) {
   const award = currentAward ? currentAward.name : '';
-  $('revealCard').classList.toggle('is-compact', people.length > 12);
+  const card = $('revealCard');
+  const list = $('revealList');
+  const grid = chooseRevealGrid(people.length);
+  card.className = 'reveal-card roll-reveal-card';
+  card.style.removeProperty('--row-h');
+  card.style.removeProperty('--row-gap');
+  if (grid) card.classList.add('cols-' + grid.cols);
+
+  let rows = 1;
+  if (grid) {
+    rows = grid.rows;
+    card.style.setProperty('--row-h', REVEAL_ROW_H[rows] + 'px');
+    card.style.setProperty('--row-gap', REVEAL_ROW_GAP[rows] + 'px');
+  } else if (people.length > 6) {
+    rows = Math.ceil(people.length / 5);
+    card.style.setProperty('--row-h', Math.max(50, Math.min(64, Math.round(600 / rows))) + 'px');
+    card.style.setProperty('--row-gap', '10px');
+  } else {
+    card.style.setProperty('--row-gap', '14px');
+  }
+
+  list.className = 'roll-reveal-list';
+  if (people.length <= 6) list.classList.add('is-vertical');
+  if (grid) { list.classList.add('is-grid'); list.style.setProperty('--cols', grid.cols); }
+  else list.style.removeProperty('--cols');
+
   $('revealAward').textContent = award + (currentAward && currentAward.prize ? ' · ' + currentAward.prize : '');
-  $('revealList').innerHTML = people.map((p, i) => `
+  list.innerHTML = people.map((p, i) => `
     <div class="roll-reveal-item" style="--i:${i}">
       <div class="roll-reveal-no">${escapeHtml(p.workNo || '-------')}</div>
-      <span class="roll-reveal-sep">-</span>
+      <span class="roll-reveal-sep"></span>
       <div class="roll-reveal-person">${escapeHtml(p.name || '？')}</div>
     </div>`).join('');
   $('reveal').hidden = false;
+  fitRevealStage();
   fitRevealText();
-  const card = $('revealCard');
+  if (card.scrollHeight > 960) {
+    card.classList.add('grid-squeeze');
+    fitRevealText();
+  }
   card.style.animation = 'none';
   void card.offsetWidth;
   card.style.animation = '';
   clearTimeout(revealTimer);
   revealTimer = setTimeout(hideReveal, Math.max(7000, people.length * 450));
+  captureRevealShot(award, award && awardRoundProgress[award] ? awardRoundProgress[award] : 1);
 }
 function hideReveal() {
   $('reveal').hidden = true;
 }
 
+/* ---------- 揭晓名单自动截图备份 ---------- */
+// 揭晓动画（0.55s）结束后静默截取整个揭晓画面并保存到服务端「截图备份」目录。
+// html2canvas 会重新解析样式，需冻结动画与渐变文字，避免截出半帧或透明字。
+let shotTimer = null;
+function captureRevealShot(award, roundNo) {
+  clearTimeout(shotTimer);
+  shotTimer = setTimeout(() => {
+    const rev = $('reveal');
+    if (!rev || rev.hidden || typeof html2canvas !== 'function') return;
+    html2canvas(rev, {
+      backgroundColor: '#4d0710',
+      scale: Math.min(2, window.devicePixelRatio || 1),
+      useCORS: true,
+      logging: false,
+      width: window.innerWidth,
+      height: window.innerHeight,
+      onclone: (doc) => {
+        const st = doc.createElement('style');
+        st.textContent = `
+          #reveal, #reveal * { animation: none !important; transition: none !important; }
+          #reveal .reveal-card, #reveal .roll-reveal-item { opacity: 1 !important; transform: none !important; }
+          #reveal .prize-name { background: none !important; -webkit-text-fill-color: #ffe4a0 !important; }
+        `;
+        doc.head.appendChild(st);
+      },
+    }).then((cv) => post('/api/screenshot/save', {
+      image: cv.toDataURL('image/png'),
+      award: award || '中奖',
+      round: roundNo || 1,
+    })).then((d) => {
+      console.info('[截图备份] 已保存：' + (d.file || '?'));
+    }).catch((e) => {
+      console.warn('[截图备份] 保存失败：' + (e && e.message));
+    });
+  }, 800);
+}
+
 /* ---------- 奖项设置 ---------- */
+function awardImageCellHtml(url) {
+  return `<div class="award-image-cell${url ? ' has-image' : ''}" title="点击上传奖品图（需 1:1 正方形）">
+    ${url ? `<img src="${escapeHtml(url)}" alt="奖品图" /><button class="award-image-clear" type="button" title="移除奖品图">×</button>` : '<span>＋</span>'}
+    <input class="award-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+    <input class="award-image-url" value="${escapeHtml(url)}" />
+  </div>`;
+}
 function awardRowHtml(a) {
   const checked = currentAward && a.name === currentAward.name ? ' checked' : '';
   const done = Number(awardProgress[a.name] || 0);
@@ -583,11 +777,28 @@ function awardRowHtml(a) {
     <input type="radio" name="currentAward" class="award-current-radio" title="设为当前奖项"${checked} />
     <input class="award-name-input" value="${escapeHtml(a.name)}" placeholder="如：特等奖" />
     <input class="award-prize-input" value="${escapeHtml(a.prize || '')}" placeholder="如：iPhone 16 Pro" />
+    ${awardImageCellHtml(a.image || '')}
     <input class="award-per-round-input" type="number" min="1" max="60" value="${perRound}" title="每轮抽取人数" />
     <input class="award-rounds-input" type="number" min="1" max="${Math.floor(60 / perRound)}" value="${rounds}" title="抽取轮数" />
     <span class="award-progress-cell${done >= total ? ' done' : ''}">${done}/${total}</span>
     <button class="award-del" type="button" title="删除该奖项">×</button>
   </div>`;
+}
+async function uploadAwardImageFile(file, cell) {
+  cell.dataset.uploading = '1';
+  cell.innerHTML = '<span>…</span>';
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${API_BASE}/api/awards/image`, { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '上传失败');
+    cell.outerHTML = awardImageCellHtml(data.url);
+    toast('奖品图已上传，点「保存设置」生效');
+  } catch (err) {
+    cell.outerHTML = awardImageCellHtml('');
+    toast('图片上传失败：' + err.message);
+  }
 }
 function syncAwardRowTotal(row) {
   if (!row) return;
@@ -624,9 +835,11 @@ function collectAwards() {
     const maxRounds = Math.max(1, Math.floor(60 / perRound));
     const rounds = Math.max(1, Math.min(maxRounds, parseInt(row.querySelector('.award-rounds-input').value, 10) || 1));
     const count = perRound * rounds;
+    const imageEl = row.querySelector('.award-image-url');
     list.push({
       name,
       prize: row.querySelector('.award-prize-input').value.trim(),
+      image: imageEl ? imageEl.value.trim() : '',
       count,
       rounds,
       roundCounts: Array(rounds).fill(perRound),
@@ -702,17 +915,61 @@ $('btnStart').addEventListener('click', startRoll);
 $('btnStopBig').addEventListener('click', stopRoll);
 $('reveal').addEventListener('click', hideReveal);
 $('btnAwards').addEventListener('click', () => openAwards().catch((e) => toast(e.message)));
+$('btnAwardSwitch').addEventListener('click', (e) => { e.stopPropagation(); toggleAwardSwitch(); });
+$('awardSwitchMenu').addEventListener('click', (e) => {
+  const item = e.target.closest('.award-switch-item');
+  if (item) switchCurrentAward(item.dataset.award).catch((err) => toast(err.message));
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.award-switch-wrap')) closeAwardSwitch();
+});
 $('btnAddAward').addEventListener('click', () => {
   $('awardsRows').insertAdjacentHTML('beforeend', awardRowHtml({ name: '', prize: '', count: 1 }));
   const rows = $('awardsRows').children;
   rows[rows.length - 1].querySelector('.award-name-input').focus();
 });
 $('awardsRows').addEventListener('click', (e) => {
+  if (e.target.classList.contains('award-image-clear')) {
+    e.stopPropagation();
+    e.target.closest('.award-image-cell').outerHTML = awardImageCellHtml('');
+    return;
+  }
+  const cell = e.target.closest('.award-image-cell');
+  if (cell) {
+    if (cell.dataset.uploading) return;
+    const input = cell.querySelector('.award-image-input');
+    if (input) input.click();
+    return;
+  }
   if (!e.target.classList.contains('award-del')) return;
   e.target.closest('.award-row').remove();
   if (!$('awardsRows').children.length) {
     $('awardsRows').insertAdjacentHTML('beforeend', awardRowHtml({ name: '', prize: '', count: 1 }));
   }
+});
+$('awardsRows').addEventListener('change', (e) => {
+  if (!e.target.classList.contains('award-image-input')) return;
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const cell = e.target.closest('.award-image-cell');
+  const objectUrl = URL.createObjectURL(file);
+  const probe = new Image();
+  probe.onload = () => {
+    const w = probe.naturalWidth, h = probe.naturalHeight;
+    URL.revokeObjectURL(objectUrl);
+    if (w !== h) {
+      e.target.value = '';
+      toast('奖品图需为 1:1 正方形，当前为 ' + w + '×' + h);
+      return;
+    }
+    uploadAwardImageFile(file, cell);
+  };
+  probe.onerror = () => {
+    URL.revokeObjectURL(objectUrl);
+    e.target.value = '';
+    toast('无法读取该图片，请重新选择');
+  };
+  probe.src = objectUrl;
 });
 $('awardsRows').addEventListener('input', (e) => {
   const row = e.target.closest('.award-row');
@@ -837,6 +1094,7 @@ document.querySelectorAll('.modal').forEach((modal) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    closeAwardSwitch();
     $('rosterModal').hidden = true;
     $('awardsModal').hidden = true;
     if (confirmResolver) resolveConfirm(false);
@@ -859,11 +1117,17 @@ window.addEventListener('resize', () => {
       fitCardText(c.name, c.nameAvail, c.name.textContent, baseNameSize);
     });
   }
-  if (!$('reveal').hidden) fitRevealText();
+  if (!$('reveal').hidden) { fitRevealStage(); fitRevealText(); }
 });
 
 /* ---------- 初始化 ---------- */
 async function init() {
+  if (API_BASE) {
+    $('btnExport').href = `${API_BASE}/api/download/winners`;
+    document.querySelectorAll('.db-tool-row a.btn').forEach((a) => {
+      a.href = API_BASE + new URL(a.getAttribute('href'), location.origin).pathname;
+    });
+  }
   try {
     await loadState();
     if (Number($('statTotal').textContent || 0) === 0) {
